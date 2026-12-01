@@ -6,6 +6,8 @@ set -euo pipefail
 # ==========================================
 CONTEXT="${SRC_CONTEXT:-}"
 NAMESPACE=""
+FETCH_ERRORS=()
+FETCH_ERRORS_JSON="[]"
 OUTPUT_FILE=""
 DEBUG="${DEBUG:-false}"
 
@@ -86,24 +88,55 @@ STORAGE_JSON=""
 NETWORK_JSON=""
 SRC_APPS_DOMAIN=""
 
+# Esegue "oc get <kinds> -o json" nel namespace corrente e mette il risultato in FETCH_OUT.
+# In caso di errore (es. RBAC) restituisce una lista vuota ma registra l'errore in
+# FETCH_ERRORS, così il report non scambia un accesso negato per un namespace vuoto.
+# Le risorse non presenti sul cluster (es. DeploymentConfig disabilitate) non sono un errore.
+# Va chiamata nella shell corrente, non dentro $(...).
+fetch_json() {
+    local kinds="$1"
+    local out err errf
+    errf=$(mktemp)
+    if out=$(oc --context "$CONTEXT" -n "$NAMESPACE" get "$kinds" -o json 2>"$errf"); then
+        FETCH_OUT="$out"
+    else
+        FETCH_OUT='{"items":[]}'
+        err=$(head -c 400 "$errf" | tr '\n' ' ')
+        if [[ "$err" != *"doesn't have a resource type"* ]]; then
+            echo "⚠ Impossibile leggere '$kinds' nel namespace '$NAMESPACE': $err" >&2
+            FETCH_ERRORS+=("$kinds: $err")
+        else
+            debug "Risorsa non disponibile sul cluster: $kinds"
+        fi
+    fi
+    rm -f "$errf"
+}
+
 fetch_data() {
     echo "Raccolta dati dal namespace '$NAMESPACE' (context: $CONTEXT)..." >&2
+    FETCH_ERRORS=()
 
     debug "Fetching deployments, statefulsets, daemonsets, cronjobs, jobs, pods, replicasets"
-    ALL_WORKLOADS_JSON=$(oc --context "$CONTEXT" -n "$NAMESPACE" \
-        get deployment,statefulset,daemonset,cronjob,job,pod,replicaset -o json 2>/dev/null || echo '{"items":[]}')
+    fetch_json deployment,statefulset,daemonset,cronjob,job,pod,replicaset
+    ALL_WORKLOADS_JSON="$FETCH_OUT"
 
     debug "Fetching deploymentconfigs"
-    DC_JSON=$(oc --context "$CONTEXT" -n "$NAMESPACE" \
-        get dc -o json 2>/dev/null || echo '{"items":[]}')
+    fetch_json dc
+    DC_JSON="$FETCH_OUT"
 
     debug "Fetching secrets, configmaps, pvcs"
-    STORAGE_JSON=$(oc --context "$CONTEXT" -n "$NAMESPACE" \
-        get secret,configmap,pvc -o json 2>/dev/null || echo '{"items":[]}')
+    fetch_json secret,configmap,pvc
+    STORAGE_JSON="$FETCH_OUT"
 
     debug "Fetching services, routes"
-    NETWORK_JSON=$(oc --context "$CONTEXT" -n "$NAMESPACE" \
-        get svc,route -o json 2>/dev/null || echo '{"items":[]}')
+    fetch_json svc,route
+    NETWORK_JSON="$FETCH_OUT"
+
+    if [[ ${#FETCH_ERRORS[@]} -gt 0 ]]; then
+        FETCH_ERRORS_JSON=$(printf '%s\n' "${FETCH_ERRORS[@]}" | jq -R . | jq -s .)
+    else
+        FETCH_ERRORS_JSON="[]"
+    fi
 
     debug "Detecting apps domain"
     SRC_APPS_DOMAIN=$(oc --context "$CONTEXT" get ingresses.config.openshift.io cluster \
@@ -122,7 +155,11 @@ fetch_data() {
         fi
     fi
 
-    echo "✔ Dati raccolti" >&2
+    if [[ ${#FETCH_ERRORS[@]} -gt 0 ]]; then
+        echo "⚠ Dati raccolti con ${#FETCH_ERRORS[@]} errori: il report del namespace sarà incompleto." >&2
+    else
+        echo "✔ Dati raccolti" >&2
+    fi
 }
 
 # ==========================================
@@ -254,6 +291,15 @@ def inval($pat):
 def match_re($s; $pat):
   [try ($s | capture($pat; "i")) catch null] | if length > 0 then .[0] else null end;
 
+# Oscura le credenziali eventualmente presenti in una URL:
+# userinfo (scheme://user:pass@host -> scheme://user:***@host) e parametri password/token.
+def redact_url:
+  if type != "string" then .
+  else
+    gsub("(?<pre>://[^:@/\\s]*):[^@/\\s]*@"; "\(.pre):***@")
+    | gsub("(?<k>[?&;](?:password|passwd|pwd|token|secret)=)[^&;\\s\"]*"; "\(.k)***"; "i")
+  end;
+
 # Easy Connect: jdbc:oracle:thin:@//host:port/service[:instance][?params]
 #               jdbc:oracle:thin:@tcps://host:port/service[:instance][?params]
 def oracle_easy($line):
@@ -287,7 +333,7 @@ def detect_deps:
                service:$e.service,
                instance:$e.instance,
                params:$e.params,
-               username:(sibling($entries; "(?:^|[._-])user(?:name)?$") // ($v | inval("(?:username|user)[=: ]+(?<v>[^\\s\"]+)")))
+               username:(sibling($entries; "(?:^|[._-])user(?:name)?$") // ($v | inval("(?:username|user)[=: ]+(?<v>[^\\s\"&;?]+)")))
              } | clean_props)}
           elif $l then
             {type:"jdbc", subtype:"oracle", key:$k,
@@ -297,7 +343,7 @@ def detect_deps:
                host:$l.hosts,
                service:$l.service,
                context:$l.context,
-               username:(sibling($entries; "(?:^|[._-])user(?:name)?$") // ($v | inval("(?:username|user)[=: ]+(?<v>[^\\s\"]+)")))
+               username:(sibling($entries; "(?:^|[._-])user(?:name)?$") // ($v | inval("(?:username|user)[=: ]+(?<v>[^\\s\"&;?]+)")))
              } | clean_props)}
           else empty end)
        else empty end),
@@ -310,8 +356,8 @@ def detect_deps:
             properties:({
               host:$m.host,
               port:($m.port // null),
-              database:($m.db // ($v | inval("database[=: ]+(?<v>[^\\s\"]+)")) // sibling($entries; "database|db[._-]?name|dbname")),
-              username:($m.user // ($v | inval("(?:username|user)[=: ]+(?<v>[^\\s\"]+)")) // sibling($entries; "username|db[._-]?user"))
+              database:($m.db // ($v | inval("database[=: ]+(?<v>[^\\s\"&;?]+)")) // sibling($entries; "database|db[._-]?name|dbname")),
+              username:($m.user // ($v | inval("(?:username|user)[=: ]+(?<v>[^\\s\"&;?]+)")) // sibling($entries; "username|db[._-]?user"))
             } | clean_props)}
           else empty end)
        else empty end),
@@ -359,7 +405,7 @@ def detect_deps:
         if $m then {type:"keycloak", subtype:null, key:$k, url:$m.url,
           properties:({
             host:$m.host, port:($m.port // null), realm:$m.realm,
-            clientId:(sibling($entries; "client[._-]?id|resource") // ($v | inval("(?:client-id|resource)[=: ]+(?<v>[^\\s\"]+)")))
+            clientId:(sibling($entries; "client[._-]?id|resource") // ($v | inval("(?:client-id|resource)[=: ]+(?<v>[^\\s\"&;?]+)")))
           } | clean_props)}
         else empty end
        else empty end),
@@ -370,23 +416,23 @@ def detect_deps:
         if $m then {type:"keycloak", subtype:null, key:$k, url:$m.url,
           properties:({
             host:$m.host, port:($m.port // null),
-            realm:(sibling($entries; "realm") // ($v | inval("realm[=: ]+(?<v>[^\\s\"]+)"))),
-            clientId:(sibling($entries; "client[._-]?id|resource") // ($v | inval("(?:client-id|resource)[=: ]+(?<v>[^\\s\"]+)")))
+            realm:(sibling($entries; "realm") // ($v | inval("realm[=: ]+(?<v>[^\\s\"&;?]+)"))),
+            clientId:(sibling($entries; "client[._-]?id|resource") // ($v | inval("(?:client-id|resource)[=: ]+(?<v>[^\\s\"&;?]+)")))
           } | clean_props)}
         else empty end
        else empty end),
 
       # --- Kafka (in-value bootstrap-servers) ---
       (if ($v | test("bootstrap[._-]?servers"; "i")) then
-        (($v | inval("bootstrap[._-]?servers[=: ]+(?<v>[^\\s\"]+)")) // null) as $bs |
+        (($v | inval("bootstrap[._-]?servers[=: ]+(?<v>[^\\s\"&;?]+)")) // null) as $bs |
         if $bs then {type:"kafka", subtype:null, key:$k, url:$bs,
           properties:({
             bootstrapServers:$bs,
-            topic:(sibling($entries; "topic") // ($v | inval("(?:^|[._-])topics?[=: ]+(?<v>[^\\s\"]+)"))),
-            consumerGroup:(sibling($entries; "group[._-]?id|consumer[._-]?group") // ($v | inval("group[._-]?id[=: ]+(?<v>[^\\s\"]+)"))),
+            topic:(sibling($entries; "topic") // ($v | inval("(?:^|[._-])topics?[=: ]+(?<v>[^\\s\"&;?]+)"))),
+            consumerGroup:(sibling($entries; "group[._-]?id|consumer[._-]?group") // ($v | inval("group[._-]?id[=: ]+(?<v>[^\\s\"&;?]+)"))),
             securityProtocol:(sibling($entries; "security[._-]?protocol") // ($v | inval("(?:security[._-])?protocol[=: ]+(?<v>SASL_(?:SSL|PLAINTEXT)|PLAINTEXT|SSL)"))),
             saslMechanism:(sibling($entries; "sasl[._-]?mechanism") // ($v | inval("(?:sasl[._-])?mechanism[=: ]+(?<v>SCRAM-SHA-(?:256|512)|PLAIN|OAUTHBEARER|GSSAPI)"))),
-            username:(sibling($entries; "(?:kafka|sasl)[._-]?user(?:name)?$") // ($v | inval("username[=]\"(?<v>[^\"]+)\"")) // ($v | inval("sasl[._-]?(?:jaas[._-]?)?username[=: ]+(?<v>[^\\s\"]+)")))
+            username:(sibling($entries; "(?:kafka|sasl)[._-]?user(?:name)?$") // ($v | inval("username[=]\"(?<v>[^\"]+)\"")) // ($v | inval("sasl[._-]?(?:jaas[._-]?)?username[=: ]+(?<v>[^\\s\"&;?]+)")))
           } | clean_props)}
         else empty end
        else empty end),
@@ -425,7 +471,7 @@ def detect_deps:
         if $m then {type:"activemq", subtype:null, key:$k, url:$m.url,
           properties:({
             host:$m.host, port:($m.port // null),
-            queue:(sibling($entries; "queue|destination") // ($v | inval("(?:queue|destination)[=: ]+(?<v>[^\\s\"]+)")))
+            queue:(sibling($entries; "queue|destination") // ($v | inval("(?:queue|destination)[=: ]+(?<v>[^\\s\"&;?]+)")))
           } | clean_props)}
         else empty end
        else empty end),
@@ -438,7 +484,8 @@ def detect_deps:
         else empty end
        else empty end)
     )
-  ] | unique_by(.type + "/" + (.subtype // "") + "/" + .url) | sort_by(.type + "/" + (.subtype // ""));
+  ] | map(.url |= redact_url)
+    | unique_by(.type + "/" + (.subtype // "") + "/" + .url) | sort_by(.type + "/" + (.subtype // ""));
 '
 
 build_workload_jq() {
@@ -1012,6 +1059,7 @@ build_structured_report() {
         --arg namespace "$NAMESPACE" \
         --arg context "$CONTEXT" \
         --arg apps_domain "$SRC_APPS_DOMAIN" \
+        --argjson fetch_errors "${FETCH_ERRORS_JSON:-[]}" \
         '{
             context: $context,
             namespace: $namespace,
@@ -1031,6 +1079,12 @@ build_structured_report() {
                 },
                 warnings: (
                     [
+                        ($fetch_errors |
+                            if length > 0 then {
+                                type: "fetchError",
+                                message: "\(length) gruppi di risorse non letti (permessi insufficienti o errore API): report incompleto",
+                                detail: (join(" | "))
+                            } else empty end),
                         ([$routes[] | select(.hostClusterBound == true)] |
                             if length > 0 then {
                                 type: "hostClusterBound",
@@ -1160,7 +1214,12 @@ scan_one_namespace() {
     rt_count=$(printf '%s' "$ROUTES_JSON" | jq 'length')
 
     if [[ $((wl_count + sec_count + cm_count + pvc_count + svc_count + rt_count)) -eq 0 ]]; then
-        echo "⚠ Namespace '$NAMESPACE' non contiene risorse da riportare: escluso dal report."
+        if [[ ${#FETCH_ERRORS[@]} -gt 0 ]]; then
+            echo "✘ Namespace '$NAMESPACE': nessuna risorsa letta a causa di errori di accesso: escluso dal report." >&2
+            printf '    - %s\n' "${FETCH_ERRORS[@]}" >&2
+        else
+            echo "⚠ Namespace '$NAMESPACE' non contiene risorse da riportare: escluso dal report."
+        fi
         echo "============================================================"
         return 0
     fi
@@ -1170,6 +1229,10 @@ scan_one_namespace() {
     # Summary per namespace
     echo ""
     echo "============================================================"
+    if [[ ${#FETCH_ERRORS[@]} -gt 0 ]]; then
+        echo "⚠ Report incompleto: alcune risorse non sono state lette:"
+        printf '    - %s\n' "${FETCH_ERRORS[@]}"
+    fi
     echo "Totale [$NAMESPACE]: ${wl_count} workload, ${sec_count} secret, ${cm_count} configmap, ${pvc_count} PVC, ${svc_count} service, ${rt_count} route"
     local sec_unb cm_unb pvc_unb
     sec_unb=$(printf '%s' "$SECRETS_JSON" | jq '[.[] | select(.unbounded)] | length')
