@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shellcheck source=lib/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+
 # ==========================================
 # CONFIGURAZIONE DI DEFAULT
 # (Puoi sovrascriverli via variabili d'ambiente)
@@ -15,6 +18,7 @@ FORCE_ALL=false
 REPLACE_REFS=false
 SRC_PATTERNS=()
 SRC_PATTERNS_JSON="[]"
+SRC_DOMAINS=()
 DST_DOMAINS=()
 REPLACE_MAP_JSON="[]"
 CLUSTER_REF_WARNINGS=()
@@ -69,182 +73,6 @@ EOF
     exit 1
 }
 
-debug() {
-    [[ "$DEBUG" == "true" ]] && echo "[DEBUG] $*" >&2
-    return 0
-}
-
-check_dependencies() {
-    local missing=()
-    for cmd in oc jq; do
-        command -v "$cmd" &>/dev/null || missing+=("$cmd")
-    done
-    if [[ ${#missing[@]} -gt 0 ]]; then
-        echo "Errore: comandi mancanti: ${missing[*]}" >&2
-        exit 1
-    fi
-}
-
-check_cluster_access() {
-    local context="$1" label="$2"
-    debug "Verifico accesso al cluster '$context'"
-    if ! oc --context "$context" whoami &>/dev/null; then
-        echo "Errore: impossibile connettersi al cluster $label (context: $context)." >&2
-        echo "Effettua il login e riprova." >&2
-        exit 1
-    fi
-    local user
-    user=$(oc --context "$context" whoami)
-    echo "✔ Connesso a $label come '$user' (context: $context)"
-}
-
-resolve_namespace() {
-    local context="$1"
-    local ns
-    if ! ns=$(oc --context "$context" project -q 2>/dev/null); then
-        echo "Errore: impossibile leggere il progetto corrente del context '$context'." >&2
-        echo "Specifica il namespace con -n." >&2
-        exit 1
-    fi
-    ns="${ns//$'\r'/}"
-    ns="${ns#"${ns%%[![:space:]]*}"}"
-    ns="${ns%"${ns##*[![:space:]]}"}"
-    if [[ -z "$ns" ]]; then
-        echo "Errore: il context '$context' non ha un progetto corrente. Specificalo con -n." >&2
-        exit 1
-    fi
-    NAMESPACE="$ns"
-}
-
-common_suffix() {
-    local a="$1" b="$2"
-    local -a pa pb common
-    local i j
-    IFS='.' read -r -a pa <<< "$a"
-    IFS='.' read -r -a pb <<< "$b"
-    i=${#pa[@]}
-    j=${#pb[@]}
-    common=()
-    while (( i > 0 && j > 0 )); do
-        i=$((i - 1))
-        j=$((j - 1))
-        if [[ "${pa[i]}" == "${pb[j]}" ]]; then
-            if [[ ${#common[@]} -eq 0 ]]; then
-                common=("${pa[i]}")
-            else
-                common=("${pa[i]}" "${common[@]}")
-            fi
-        else
-            break
-        fi
-    done
-    if (( ${#common[@]} >= 2 )); then
-        local IFS='.'
-        echo "${common[*]}"
-    fi
-}
-
-add_pattern() {
-    local candidate="$1"
-    local existing
-    [[ -z "$candidate" || ${#candidate} -lt 3 ]] && return 0
-    if [[ ${#SRC_PATTERNS[@]} -gt 0 ]]; then
-        for existing in "${SRC_PATTERNS[@]}"; do
-            [[ "$existing" == "$candidate" ]] && return 0
-        done
-    fi
-    SRC_PATTERNS+=("$candidate")
-}
-
-detect_cluster_domains() {
-    local context="$1"
-    local server host apps base
-
-    server=$(oc config view --context "$context" --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null || true)
-    host=$(printf '%s' "$server" | sed -E 's#^[a-zA-Z][a-zA-Z0-9+.-]*://##; s#/.*##; s#:[0-9]+$##')
-    apps=$(oc --context "$context" get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}' 2>/dev/null || true)
-
-    base=""
-    if [[ -n "$host" && -n "$apps" ]]; then
-        base=$(common_suffix "$host" "$apps" || true)
-    elif [[ "$host" == api.* || "$host" == apps.* ]]; then
-        base="${host#*.}"
-    elif [[ "$apps" == api.* || "$apps" == apps.* ]]; then
-        base="${apps#*.}"
-    fi
-
-    echo "${host:-}" "${apps:-}" "${base:-}"
-}
-
-detect_src_patterns() {
-    local domains
-    SRC_PATTERNS=()
-
-    domains=($(detect_cluster_domains "$SRC_CONTEXT"))
-    local host="${domains[0]:-}" apps="${domains[1]:-}" base="${domains[2]:-}"
-
-    add_pattern "$host"
-    add_pattern "$apps"
-    add_pattern "$base"
-
-    if [[ ${#SRC_PATTERNS[@]} -eq 0 ]]; then
-        SRC_PATTERNS_JSON="[]"
-        echo "Nessun pattern del cluster sorgente rilevato: il controllo dei riferimenti verrà saltato."
-        return 0
-    fi
-
-    local sorted="" line
-    sorted=$(printf '%s\n' "${SRC_PATTERNS[@]}" | awk '{ print length, $0 }' | sort -nr | cut -d' ' -f2-)
-    SRC_PATTERNS=()
-    while IFS= read -r line; do
-        [[ -n "$line" ]] && SRC_PATTERNS+=("$line")
-    done <<< "$sorted"
-
-    SRC_PATTERNS_JSON=$(printf '%s\n' "${SRC_PATTERNS[@]}" | jq -R . | jq -s .)
-    echo "Pattern del cluster sorgente: $(printf '%s, ' "${SRC_PATTERNS[@]}" | sed 's/, $//')"
-    debug "SRC_PATTERNS_JSON=$SRC_PATTERNS_JSON"
-}
-
-detect_dst_patterns() {
-    local domains
-    DST_DOMAINS=()
-
-    domains=($(detect_cluster_domains "$DST_CONTEXT"))
-    DST_DOMAINS=("${domains[@]}")
-    local host="${DST_DOMAINS[0]:-}" apps="${DST_DOMAINS[1]:-}" base="${DST_DOMAINS[2]:-}"
-
-    if [[ -n "$host" || -n "$apps" || -n "$base" ]]; then
-        echo "Pattern del cluster destinazione: $(echo "$host $apps $base" | xargs | tr ' ' ', ')"
-    fi
-}
-
-build_replace_map() {
-    [[ "$SRC_PATTERNS_JSON" == "[]" ]] && return 0
-
-    local src_domains dst_domains
-    src_domains=($(detect_cluster_domains "$SRC_CONTEXT"))
-    dst_domains=("${DST_DOMAINS[@]:-}")
-
-    local src_host="${src_domains[0]:-}" src_apps="${src_domains[1]:-}" src_base="${src_domains[2]:-}"
-    local dst_host="${dst_domains[0]:-}" dst_apps="${dst_domains[1]:-}" dst_base="${dst_domains[2]:-}"
-
-    local pairs=()
-    [[ -n "$src_apps" && -n "$dst_apps" && "$src_apps" != "$dst_apps" ]] && pairs+=("{\"src\":$(printf '%s' "$src_apps" | jq -R .),\"dst\":$(printf '%s' "$dst_apps" | jq -R .)}")
-    [[ -n "$src_host" && -n "$dst_host" && "$src_host" != "$dst_host" ]] && pairs+=("{\"src\":$(printf '%s' "$src_host" | jq -R .),\"dst\":$(printf '%s' "$dst_host" | jq -R .)}")
-    [[ -n "$src_base" && -n "$dst_base" && "$src_base" != "$dst_base" ]] && pairs+=("{\"src\":$(printf '%s' "$src_base" | jq -R .),\"dst\":$(printf '%s' "$dst_base" | jq -R .)}")
-
-    if [[ ${#pairs[@]} -eq 0 ]]; then
-        REPLACE_MAP_JSON="[]"
-        return 0
-    fi
-
-    local joined
-    joined=$(printf '%s,' "${pairs[@]}")
-    joined="${joined%,}"
-    REPLACE_MAP_JSON=$(printf '[%s]' "$joined" | jq 'sort_by(-(.src | length))')
-    debug "REPLACE_MAP_JSON=$REPLACE_MAP_JSON"
-}
-
 is_cluster_managed_secret() {
     case "$1" in
         kubernetes.io/service-account-token|kubernetes.io/dockercfg|kubernetes.io/dockerconfigjson)
@@ -290,65 +118,6 @@ resource_summary() {
     echo "  tipo: $stype, chiavi data: $data_count, labels: $labels"
 }
 
-collect_cluster_references() {
-    local json="$1" rtype="$2" rname="$3" decode="$4"
-    [[ "$SRC_PATTERNS_JSON" == "[]" ]] && return 0
-
-    local out row n i
-    if ! out=$(jq -c \
-        --argjson patterns "$SRC_PATTERNS_JSON" \
-        --argjson decode "$decode" \
-        --arg rtype "$rtype" \
-        --arg rname "$rname" '
-            [ .data // {}
-            | to_entries[]
-            | .key as $k
-            | (if $decode then (.value | try @base64d catch empty) else (.value // empty) end) as $v
-            | select($v != "")
-            | first($patterns[] as $p | select($v | contains($p)) | $p) as $p
-            | select($p != null)
-            | {
-                type: $rtype,
-                name: $rname,
-                key: $k,
-                pattern: $p,
-                value: (
-                    ($v | gsub("\n"; " ") | gsub("\r"; " ")) as $flat
-                    | if ($flat | length) > 120 then $flat[0:117] + "..." else $flat end
-                )
-              }
-            ]
-        ' <<< "$json"); then
-        echo "Errore: scansione riferimenti non riuscita per $rtype '$rname'." >&2
-        return 0
-    fi
-
-    n=$(printf '%s' "$out" | jq 'length')
-    for (( i = 0; i < n; i++ )); do
-        row=$(printf '%s' "$out" | jq -c ".[$i]")
-        [[ -n "$row" && "$row" != "null" ]] && CLUSTER_REF_WARNINGS+=("$row")
-    done
-    return 0
-}
-
-replace_domain_refs() {
-    local json="$1" decode="$2"
-    [[ "$REPLACE_MAP_JSON" == "[]" ]] && printf '%s' "$json" && return 0
-
-    printf '%s\n' "$json" | jq --argjson map "$REPLACE_MAP_JSON" --argjson decode "$decode" '
-        if $decode then
-            .data //= {} | .data |= with_entries(
-                .value |= (. as $b64 | try (($b64 | @base64d) as $v |
-                    reduce $map[] as $m ($v; gsub($m.src; $m.dst)) | @base64) catch $b64)
-            )
-        else
-            .data //= {} | .data |= with_entries(
-                .value |= reduce $map[] as $m (.; gsub($m.src; $m.dst))
-            )
-        end
-    '
-}
-
 prepare_secret() {
     local name="$1"
     local raw clean stype exists_on_dst=false
@@ -375,7 +144,7 @@ prepare_secret() {
             return 0
         else
             local confirm
-            read -rp "  Vuoi migrare comunque questo Secret? [s/N] " confirm
+            read -rp "  Vuoi migrare comunque questo Secret? [s/N] " confirm || true
             if [[ ! "$confirm" =~ ^[sySY]$ ]]; then
                 echo "  Saltato." >&2
                 SKIPPED_NAMES+=("$name")
@@ -417,7 +186,7 @@ confirm_replacements() {
             echo "⚠ Il Secret '$name' esiste già: verrà sostituito."
             continue
         fi
-        read -rp "Il Secret '$name' esiste già sul destinazione. Sostituire? [s/N] " ans
+        read -rp "Il Secret '$name' esiste già sul destinazione. Sostituire? [s/N] " ans || true
         if [[ "$ans" =~ ^[sySY]$ ]]; then
             echo "⚠ Attenzione: la sostituzione eliminerà e ricreerà il Secret '$name'."
         else
@@ -447,69 +216,20 @@ apply_secret() {
     local name="$1" json="$2" do_replace="$3"
 
     if [[ "$do_replace" == "true" ]]; then
-        echo "Elimino Secret esistente '$name' sul cluster destinazione..."
-        debug "oc --context $DST_CONTEXT -n $NAMESPACE delete secret $name"
-        if ! oc --context "$DST_CONTEXT" -n "$NAMESPACE" delete secret "$name" --wait=true; then
-            echo "Errore durante l'eliminazione del Secret '$name' esistente." >&2
-            return 1
-        fi
-        echo "✔ Secret eliminato, ricreo..."
+        echo "Sostituisco Secret '$name' sul cluster destinazione (eliminazione e ricreazione)..."
+        replace_resource secret "$name" "$json" || return 1
+        echo "✔ Secret '$name' sostituito sul cluster destinazione"
+        REPLACED_NAMES+=("$name")
+        return 0
     fi
 
     echo "Creo Secret '$name' sul cluster destinazione..."
     debug "oc --context $DST_CONTEXT -n $NAMESPACE apply -f - ($name)"
     if ! printf '%s\n' "$json" | oc --context "$DST_CONTEXT" -n "$NAMESPACE" apply -f - >/dev/null; then
-        echo "Errore durante la creazione del Secret '$name'." >&2
+        echo "Errore durante la creazione di Secret '$name'." >&2
         return 1
     fi
-
-    if [[ "$do_replace" == "true" ]]; then
-        echo "✔ Secret '$name' sostituito sul cluster destinazione"
-        REPLACED_NAMES+=("$name")
-    else
-        echo "✔ Secret '$name' creato sul cluster destinazione"
-    fi
-}
-
-print_cluster_refs() {
-    local row
-    [[ ${#CLUSTER_REF_WARNINGS[@]} -eq 0 ]] && return 0
-    echo "⚠ Riferimenti al cluster sorgente rilevati:"
-    for row in "${CLUSTER_REF_WARNINGS[@]}"; do
-        printf '%s\n' "$row" | jq -r '
-            "  \(.type) '\''\(.name)'\'', chiave '\''\(.key)'\'':",
-            "      \(.value)",
-            "      (pattern: \(.pattern))"
-        '
-    done
-}
-
-print_residual_warnings() {
-    [[ ${#CLUSTER_REF_WARNINGS[@]} -eq 0 ]] && return 0
-    echo ""
-    print_cluster_refs
-    echo ""
-    echo "Verifica e aggiorna manualmente questi valori sul cluster destinazione."
-}
-
-print_replace_map() {
-    [[ "$REPLACE_MAP_JSON" == "[]" ]] && return 0
-    echo "Mapping di sostituzione domini:"
-    printf '%s\n' "$REPLACE_MAP_JSON" | jq -r '.[] | "  \(.src) → \(.dst)"'
-}
-
-ask_replace_refs() {
-    if [[ "$REPLACE_REFS" == "true" ]]; then
-        echo "Sostituzione automatica dei riferimenti di dominio attiva (-R)."
-        return 0
-    fi
-    if [[ "$SKIP_CONFIRM" == "true" || ! -t 0 ]]; then
-        echo "Riferimenti di dominio lasciati inalterati (usa -R per sostituirli automaticamente)."
-        return 1
-    fi
-    local ans
-    read -rp "Sostituire i riferimenti al dominio sorgente con quello destinazione? [s/N] " ans
-    [[ "$ans" =~ ^[sySY]$ ]]
+    echo "✔ Secret '$name' creato sul cluster destinazione"
 }
 
 # ==========================================
@@ -569,7 +289,7 @@ done
 # ==========================================
 # ESECUZIONE
 # ==========================================
-check_dependencies
+require_commands oc jq
 
 if [[ -z "$NAMESPACE" ]]; then
     resolve_namespace "$SRC_CONTEXT"
@@ -680,7 +400,7 @@ fi
 
 echo ""
 if [[ "$SKIP_CONFIRM" != "true" ]]; then
-    read -rp "Procedere con la migrazione di ${#READY_NAMES[@]} Secret? [s/N] " confirm
+    read -rp "Procedere con la migrazione di ${#READY_NAMES[@]} Secret? [s/N] " confirm || true
     if [[ ! "$confirm" =~ ^[sySY]$ ]]; then
         echo "Operazione annullata."
         exit 0

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shellcheck source=lib/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+
 # ==========================================
 # CONFIGURAZIONE DI DEFAULT
 # (Puoi sovrascriverli via variabili d'ambiente)
@@ -76,11 +79,6 @@ EOF
     exit 1
 }
 
-debug() {
-    [[ "$DEBUG" == "true" ]] && echo "[DEBUG] $*" >&2
-    return 0
-}
-
 cleanup() {
     local exit_code=$?
 
@@ -105,49 +103,6 @@ cleanup() {
 }
 
 trap cleanup EXIT
-
-check_dependencies() {
-    local missing=()
-    for cmd in oc jq; do
-        command -v "$cmd" &>/dev/null || missing+=("$cmd")
-    done
-    if [[ ${#missing[@]} -gt 0 ]]; then
-        echo "Errore: comandi mancanti: ${missing[*]}" >&2
-        exit 1
-    fi
-}
-
-check_cluster_access() {
-    local context="$1" label="$2"
-    debug "Verifico accesso al cluster '$context'"
-    if ! oc --context "$context" whoami &>/dev/null; then
-        echo "Errore: impossibile connettersi al cluster $label (context: $context)." >&2
-        echo "Effettua il login e riprova." >&2
-        exit 1
-    fi
-    local user
-    user=$(oc --context "$context" whoami)
-    echo "✔ Connesso a $label come '$user' (context: $context)"
-}
-
-# Imposta PVC_NAMESPACE al progetto corrente del context sorgente.
-resolve_namespace() {
-    local context="$1"
-    local ns
-    if ! ns=$(oc --context "$context" project -q 2>/dev/null); then
-        echo "Errore: impossibile leggere il progetto corrente del context '$context'." >&2
-        echo "Specifica il namespace con -n." >&2
-        exit 1
-    fi
-    ns="${ns//$'\r'/}"
-    ns="${ns#"${ns%%[![:space:]]*}"}"
-    ns="${ns%"${ns##*[![:space:]]}"}"
-    if [[ -z "$ns" ]]; then
-        echo "Errore: il context '$context' non ha un progetto corrente. Specificalo con -n." >&2
-        exit 1
-    fi
-    PVC_NAMESPACE="$ns"
-}
 
 # Cerca nel mapping file la SC di destinazione corrispondente a src_sc.
 # Formato riga: sc-sorgente=sc-destinazione. Righe vuote e commenti (#) ignorati.
@@ -365,20 +320,29 @@ wait_for_pod() {
     local context="$1" namespace="$2" pod_name="$3" timeout="${4:-180}"
     echo "  Attendo che il pod '$pod_name' sia pronto (timeout: ${timeout}s)..." >&2
     if ! oc --context "$context" -n "$namespace" wait pod/"$pod_name" \
-        --for=condition=Ready --timeout="${timeout}s" 2>/dev/null; then
+        --for=condition=Ready --timeout="${timeout}s" >/dev/null 2>&1; then
         echo "Errore: il pod '$pod_name' non è diventato Ready entro ${timeout}s." >&2
         echo "Verifica con: oc --context $context -n $namespace describe pod $pod_name" >&2
         return 1
     fi
 }
 
-create_temp_pod() {
-    local context="$1" namespace="$2" pvc_name="$3" pod_suffix="$4"
-
-    local safe_name
+# Calcola il nome del pod temporaneo (max 63 caratteri, senza '-' finali).
+temp_pod_name() {
+    local pvc_name="$1" pod_suffix="$2"
+    local safe_name pod_name
     safe_name=$(echo "$pvc_name" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g')
-    local pod_name="migrate-${pod_suffix}-${safe_name}"
+    pod_name="migrate-${pod_suffix}-${safe_name}"
     pod_name="${pod_name:0:63}"
+    pod_name="${pod_name%"${pod_name##*[!-]}"}"
+    printf '%s' "$pod_name"
+}
+
+# Crea il pod temporaneo e attende che sia Ready.
+# Va chiamata nella shell corrente (non in $(...)) così che CLEANUP_ITEMS
+# venga aggiornato e il trap di uscita possa eliminare il pod.
+create_temp_pod() {
+    local context="$1" namespace="$2" pvc_name="$3" pod_name="$4"
 
     debug "Creo pod temporaneo '$pod_name' (context: $context, ns: $namespace, image: $RSYNC_POD_IMAGE)"
 
@@ -407,8 +371,18 @@ EOF
 
     CLEANUP_ITEMS+=("pod|${context}|${namespace}|${pod_name}")
     wait_for_pod "$context" "$namespace" "$pod_name"
+}
 
-    echo "$pod_name"
+delete_temp_pod() {
+    local context="$1" namespace="$2" pod_name="$3"
+    local i
+    echo "  Elimino pod temporaneo '$pod_name' (context: $context)" >&2
+    oc --context "$context" -n "$namespace" delete pod "$pod_name" --wait=true >/dev/null 2>&1 || \
+        echo "  ⚠ Impossibile eliminare il pod '$pod_name': rimuovilo manualmente." >&2
+    for i in "${!CLEANUP_ITEMS[@]}"; do
+        [[ "${CLEANUP_ITEMS[$i]}" == "pod|${context}|${namespace}|${pod_name}" ]] && unset "CLEANUP_ITEMS[$i]"
+    done
+    return 0
 }
 
 copy_pvc_data() {
@@ -420,7 +394,8 @@ copy_pvc_data() {
     echo ""
     echo "--- Fase 1/4: Creo pod temporaneo sul cluster sorgente ---"
     local src_pod
-    src_pod=$(create_temp_pod "$src_context" "$namespace" "$pvc_name" "src")
+    src_pod=$(temp_pod_name "$pvc_name" "src")
+    create_temp_pod "$src_context" "$namespace" "$pvc_name" "$src_pod"
     echo "  ✔ Pod sorgente pronto: $src_pod" >&2
 
     echo ""  >&2
@@ -430,11 +405,13 @@ copy_pvc_data() {
     local data_size
     data_size=$(du -sh "$TEMP_DIR" 2>/dev/null | cut -f1)
     echo "  ✔ Dati scaricati sul bastion ($data_size)" >&2
+    delete_temp_pod "$src_context" "$namespace" "$src_pod"
 
     echo "" >&2
     echo "--- Fase 3/4: Creo pod temporaneo sul cluster destinazione ---" >&2
     local dst_pod
-    dst_pod=$(create_temp_pod "$dst_context" "$namespace" "$pvc_name" "dst")
+    dst_pod=$(temp_pod_name "$pvc_name" "dst")
+    create_temp_pod "$dst_context" "$namespace" "$pvc_name" "$dst_pod"
     echo "  ✔ Pod destinazione pronto: $dst_pod" >&2
 
     echo "" >&2
@@ -442,6 +419,7 @@ copy_pvc_data() {
     debug "oc --context $dst_context -n $namespace rsync $TEMP_DIR/ ${dst_pod}:/data/"
     oc --context "$dst_context" -n "$namespace" rsync "${TEMP_DIR}/" "${dst_pod}:/data/"
     echo "  ✔ Dati trasferiti al cluster destinazione" >&2
+    delete_temp_pod "$dst_context" "$namespace" "$dst_pod"
 }
 
 # ==========================================
@@ -494,10 +472,11 @@ fi
 # ==========================================
 # ESECUZIONE
 # ==========================================
-check_dependencies
+require_commands oc jq
 
 if [[ -z "$PVC_NAMESPACE" ]]; then
     resolve_namespace "$SRC_CONTEXT"
+    PVC_NAMESPACE="$NAMESPACE"
     echo "Namespace non specificato: uso '$PVC_NAMESPACE' (progetto corrente di $SRC_CONTEXT)"
 fi
 
@@ -526,11 +505,16 @@ echo "✔ Namespace '$PVC_NAMESPACE' presente su entrambi i cluster"
 # Verifica se il PVC esiste già sul destinazione
 REPLACE_PVC=false
 if oc --context "$DST_CONTEXT" -n "$PVC_NAMESPACE" get pvc "$PVC_NAME" &>/dev/null; then
-    if [[ "$SKIP_CONFIRM" == "true" || ! -t 0 ]]; then
+    if [[ "$SKIP_CONFIRM" == "true" ]]; then
         REPLACE_PVC=true
-        echo "⚠ Il PVC '$PVC_NAME' esiste già sul destinazione: verrà sostituito."
+        echo "⚠ Il PVC '$PVC_NAME' esiste già sul destinazione: verrà sostituito (-y)."
+    elif [[ ! -t 0 ]]; then
+        echo "Errore: il PVC '$PVC_NAME' esiste già sul destinazione e la sessione non è interattiva." >&2
+        echo "La sostituzione cancella il volume e i suoi dati: usa -y per confermarla esplicitamente." >&2
+        exit 1
     else
-        read -rp "Il PVC '$PVC_NAME' esiste già sul destinazione. Sostituire? [s/N] " ans
+        ans=""
+        read -rp "Il PVC '$PVC_NAME' esiste già sul destinazione. Sostituire? [s/N] " ans || true
         if [[ "$ans" =~ ^[sySY]$ ]]; then
             REPLACE_PVC=true
         else
@@ -585,9 +569,24 @@ if [[ "$DEBUG" == "true" ]]; then
     echo "" >&2
 fi
 
+# Con copia dati, verifica prima di creare il PVC se il sorgente è montato da pod attivi
+if [[ "$COPY_DATA" == "true" ]]; then
+    if ! check_pvc_in_use "$SRC_CONTEXT" "$PVC_NAMESPACE" "$PVC_NAME"; then
+        if [[ "$SKIP_CONFIRM" != "true" ]]; then
+            confirm=""
+            read -rp "Continuare comunque? [s/N] " confirm || true
+            if [[ ! "$confirm" =~ ^[sySY]$ ]]; then
+                echo "Operazione annullata."
+                exit 0
+            fi
+        fi
+    fi
+fi
+
 # Conferma interattiva
 if [[ "$SKIP_CONFIRM" != "true" ]]; then
-    read -rp "Procedere con la migrazione? [s/N] " confirm
+    confirm=""
+    read -rp "Procedere con la migrazione? [s/N] " confirm || true
     if [[ ! "$confirm" =~ ^[sySY]$ ]]; then
         echo "Operazione annullata."
         exit 0
@@ -618,16 +617,6 @@ if [[ "$COPY_DATA" == "true" ]]; then
     echo "============================================================"
     echo "Avvio copia dati"
     echo "============================================================"
-
-    if ! check_pvc_in_use "$SRC_CONTEXT" "$PVC_NAMESPACE" "$PVC_NAME"; then
-        if [[ "$SKIP_CONFIRM" != "true" ]]; then
-            read -rp "Continuare comunque? [s/N] " confirm
-            if [[ ! "$confirm" =~ ^[sySY]$ ]]; then
-                echo "Operazione annullata. Il PVC è stato creato ma i dati non sono stati copiati."
-                exit 0
-            fi
-        fi
-    fi
 
     copy_pvc_data "$SRC_CONTEXT" "$DST_CONTEXT" "$PVC_NAMESPACE" "$PVC_NAME"
 fi

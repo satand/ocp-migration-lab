@@ -28,7 +28,7 @@ Il namespace deve già esistere sul cluster destinazione.
 | `scripts/migrate-secret.sh` | Copia uno o più Secret; quelli gestiti dal cluster si saltano, salvo `-a` |
 | `scripts/migrate-route.sh` | Copia Route e, se manca, il Service associato |
 
-Ogni script ha l'help con `-h`.
+Ogni script ha l'help con `-h`. Gli script `migrate-*` caricano le funzioni comuni da `scripts/lib/common.sh`: se copi gli script sul bastion, copia anche la directory `lib/`.
 
 ## Scan
 
@@ -57,7 +57,9 @@ Durante la scansione di ConfigMap e Secret, lo script analizza i valori delle si
 | **ActiveMQ** | `failover:(`, `tcp://` con activemq/artemis/61616 | host, port, queue |
 | **Servizio interno** | `http(s)://*.svc`, `*.svc.cluster.local` | host, port, path |
 
-L'estrazione avviene in due livelli: (1) parsing dei pattern URL/valore e (2) ricerca di chiavi "sorelle" all'interno della stessa ConfigMap o Secret (es. una chiave `db.username` associata a una chiave `db.url`). Le chiavi sensibili (`password`, `token`, `credential`, `private.key` ecc.) non vengono mai estratte.
+L'estrazione avviene in due livelli: (1) parsing dei pattern URL/valore e (2) ricerca di chiavi "sorelle" all'interno della stessa ConfigMap o Secret (es. una chiave `db.username` associata a una chiave `db.url`). Le chiavi sensibili (`password`, `token`, `credential`, `private.key` ecc.) non vengono mai estratte, e nelle URL le credenziali vengono oscurate (`mongodb://user:***@host`, `?password=***`).
+
+Se lo scan non riesce a leggere alcune risorse (per esempio per permessi RBAC insufficienti), lo segnala nel testo, nel JSON (warning `fetchError`) e nell'HTML: il report di quel namespace va considerato incompleto.
 
 > ⚠ I risultati sono euristici e potrebbero non essere completi o attendibili. Rappresentano un aiuto nell'analisi, non un inventario esatto delle dipendenze.
 
@@ -110,7 +112,11 @@ Si possono combinare più file JSON in un unico report:
 
 ### Sostituzione risorse esistenti
 
-Se una risorsa esiste già sul cluster destinazione, tutti gli script `migrate-*` chiedono conferma prima di sostituirla (cancellazione e ricreazione). Con `-y` la sostituzione è automatica:
+Se una risorsa esiste già sul cluster destinazione, tutti gli script `migrate-*` chiedono conferma prima di sostituirla (cancellazione e ricreazione). Prima di cancellarla, lo script salva la versione esistente: se la ricreazione fallisce, la ripristina (ConfigMap, Secret e Route). Con `-y` la sostituzione è automatica.
+
+Per i PVC la sostituzione cancella il volume e i suoi dati: se la sessione non è interattiva, lo script si ferma a meno che non sia passato esplicitamente `-y`.
+
+Esempio:
 
 ```bash
 ./scripts/migrate-cm.sh -s src-cluster -d dst-cluster -y -n my-project app-config
@@ -127,7 +133,7 @@ Con `-R` la sostituzione avviene automaticamente senza chiedere:
 ./scripts/migrate-secret.sh -s src-cluster -d dst-cluster -R -y -n my-project db-creds
 ```
 
-Il mapping viene costruito automaticamente dai domini dei due cluster (es. `apps.ocp4-src.example.com` → `apps.ocp4-dst.example.com`). I riferimenti che non corrispondono a nessun mapping restano inalterati e vengono segnalati nel riepilogo finale.
+Il mapping viene costruito automaticamente dai domini dei due cluster (es. `apps.ocp4-src.example.com` → `apps.ocp4-dst.example.com`). La sostituzione è letterale. Il dominio base viene ricavato solo dall'hostname API (`api.<base>`) e deve avere almeno tre livelli, così un suffisso generico come `example.com` non viene mai sostituito. I riferimenti che non corrispondono a nessun mapping restano inalterati e vengono segnalati nel riepilogo finale.
 
 ### Route
 
@@ -151,3 +157,5 @@ SRC_TOKEN="$(oc --context src-cluster whoami -t)" \
 DST_TOKEN="$(oc --context dst-cluster whoami -t)" \
   ./scripts/copy-images.sh -s "$SRC_REGISTRY" -d "$DST_REGISTRY" my-project/my-app:1.0
 ```
+
+La verifica TLS dei registry è disattivata per default (cluster con CA interne). Per abilitarla usa `-t` oppure `TLS_VERIFY=true`.

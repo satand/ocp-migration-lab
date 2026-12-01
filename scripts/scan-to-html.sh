@@ -705,7 +705,7 @@ function renderSummary(ns) {
     // Warnings
     if (s.warnings && s.warnings.length > 0) {
         s.warnings.forEach(function(w) {
-            const cls = (w.type === 'certMismatch') ? 'summary-warning error' : 'summary-warning';
+            const cls = (w.type === 'certMismatch' || w.type === 'fetchError') ? 'summary-warning error' : 'summary-warning';
             h += '<div class="' + cls + '">';
             h += '<div class="warn-title">' + esc(w.message) + '</div>';
             h += '<div class="warn-detail">' + esc(w.detail) + '</div>';

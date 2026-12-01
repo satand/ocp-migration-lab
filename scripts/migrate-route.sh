@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shellcheck source=lib/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+
 # ==========================================
 # CONFIGURAZIONE DI DEFAULT
 # ==========================================
@@ -61,11 +64,6 @@ EOF
     exit 1
 }
 
-debug() {
-    [[ "$DEBUG" == "true" ]] && echo "[DEBUG] $*" >&2
-    return 0
-}
-
 check_dependencies() {
     local missing=()
     for cmd in oc jq; do
@@ -78,37 +76,6 @@ check_dependencies() {
     if ! command -v openssl &>/dev/null; then
         echo "⚠ 'openssl' non trovato: le route con certificato esterno non potranno essere validate." >&2
     fi
-}
-
-check_cluster_access() {
-    local context="$1" label="$2"
-    debug "Verifico accesso al cluster '$context'"
-    if ! oc --context "$context" whoami &>/dev/null; then
-        echo "Errore: impossibile connettersi al cluster $label (context: $context)." >&2
-        echo "Effettua il login e riprova." >&2
-        exit 1
-    fi
-    local user
-    user=$(oc --context "$context" whoami)
-    echo "✔ Connesso a $label come '$user' (context: $context)"
-}
-
-resolve_namespace() {
-    local context="$1"
-    local ns
-    if ! ns=$(oc --context "$context" project -q 2>/dev/null); then
-        echo "Errore: impossibile leggere il progetto corrente del context '$context'." >&2
-        echo "Specifica il namespace con -n." >&2
-        exit 1
-    fi
-    ns="${ns//$'\r'/}"
-    ns="${ns#"${ns%%[![:space:]]*}"}"
-    ns="${ns%"${ns##*[![:space:]]}"}"
-    if [[ -z "$ns" ]]; then
-        echo "Errore: il context '$context' non ha un progetto corrente. Specificalo con -n." >&2
-        exit 1
-    fi
-    NAMESPACE="$ns"
 }
 
 detect_apps_domain() {
@@ -377,7 +344,7 @@ prepare_route() {
             echo "⚠ La route '$name' esiste già sul destinazione: verrà sostituita."
         else
             local ans
-            read -rp "La route '$name' esiste già sul destinazione. Sostituire? [s/N] " ans
+            read -rp "La route '$name' esiste già sul destinazione. Sostituire? [s/N] " ans || true
             if [[ "$ans" =~ ^[sySY]$ ]]; then
                 replace_existing=true
             else
@@ -439,17 +406,13 @@ apply_route_item() {
     fi
 
     if [[ "$do_replace" == "true" ]]; then
-        debug "oc --context $DST_CONTEXT -n $NAMESPACE delete route $name"
-        if ! oc --context "$DST_CONTEXT" -n "$NAMESPACE" delete route "$name" --wait=true 2>/dev/null; then
-            echo "Errore durante l'eliminazione della route '$name' esistente." >&2
+        replace_resource route "$name" "$route_json" || return 1
+    else
+        debug "Creo route '$name' sul destinazione"
+        if ! printf '%s\n' "$route_json" | oc --context "$DST_CONTEXT" -n "$NAMESPACE" apply -f - >/dev/null; then
+            echo "Errore durante la creazione della route '$name'." >&2
             return 1
         fi
-    fi
-
-    debug "Creo route '$name' sul destinazione"
-    if ! printf '%s\n' "$route_json" | oc --context "$DST_CONTEXT" -n "$NAMESPACE" apply -f - >/dev/null; then
-        echo "Errore durante la creazione della route '$name'." >&2
-        return 1
     fi
 
     if [[ "$do_replace" == "true" ]]; then
@@ -651,7 +614,7 @@ fi
 
 echo ""
 if [[ "$SKIP_CONFIRM" != "true" ]]; then
-    read -rp "Procedere con la migrazione di ${#READY_ITEMS[@]} route? [s/N] " confirm
+    read -rp "Procedere con la migrazione di ${#READY_ITEMS[@]} route? [s/N] " confirm || true
     if [[ ! "$confirm" =~ ^[sySY]$ ]]; then
         echo "Operazione annullata."
         exit 0

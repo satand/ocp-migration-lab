@@ -12,7 +12,9 @@ DST_REGISTRY="${DST_REGISTRY:-default-route-openshift-image-registry.apps.cluste
 SRC_TOKEN="${SRC_TOKEN:-}"
 DST_TOKEN="${DST_TOKEN:-}"
 
-# Imposta a true se i cluster usano certificati autofirmati o CA interne non presenti nel trust store del bastion
+# Verifica TLS dei registry. Default false per compatibilità con cluster che usano
+# certificati autofirmati o CA interne non presenti nel trust store del bastion.
+# Usa -t (o TLS_VERIFY=true) per abilitarla.
 TLS_VERIFY="${TLS_VERIFY:-false}"
 
 # Modalità debug: mostra i comandi eseguiti
@@ -31,7 +33,9 @@ Opzioni:
   -f <file>       Leggi la lista di immagini da un file (una per riga, righe vuote e # ignorate)
   -s <registry>   Host/Route del registry sorgente (default: $SRC_REGISTRY)
   -d <registry>   Host/Route del registry destinazione (default: $DST_REGISTRY)
-  -k              Disabilita la verifica TLS/SSL (default: $TLS_VERIFY)
+  -k              Disabilita la verifica TLS/SSL
+  -t              Abilita la verifica TLS/SSL
+                  (default: TLS_VERIFY=$TLS_VERIFY)
   -v              Modalità debug: mostra i comandi skopeo eseguiti
   -h              Mostra questo messaggio di aiuto
 
@@ -67,8 +71,8 @@ copy_image() {
     local img_path="$1"
 
     # Rimuove eventuali prefissi di registry se presenti per standardizzare
-    img_path="${img_path#$SRC_REGISTRY/}"
     img_path="${img_path#docker://}"
+    img_path="${img_path#"$SRC_REGISTRY"/}"
 
     if [[ "$img_path" != *:* ]]; then
         echo "⚠ Attenzione: '$img_path' non ha un tag, skopeo userà ':latest' che potrebbe non esistere." >&2
@@ -119,9 +123,9 @@ process_line() {
     [[ -z "$line" || "$line" =~ ^# ]] && return 0
 
     if copy_image "$line"; then
-        (( ok_count++ ))
+        ok_count=$((ok_count + 1))
     else
-        (( err_count++ ))
+        err_count=$((err_count + 1))
         failed_images+=("$line")
     fi
 }
@@ -131,12 +135,13 @@ process_line() {
 # ==========================================
 IMAGE_LIST_FILE=""
 
-while getopts "f:s:d:kvh" opt; do
+while getopts "f:s:d:ktvh" opt; do
     case "$opt" in
         f) IMAGE_LIST_FILE="$OPTARG" ;;
         s) SRC_REGISTRY="$OPTARG" ;;
         d) DST_REGISTRY="$OPTARG" ;;
         k) TLS_VERIFY="false" ;;
+        t) TLS_VERIFY="true" ;;
         v) DEBUG="true" ;;
         h) usage ;;
         *) usage ;;
