@@ -26,7 +26,7 @@ Il namespace deve già esistere sul cluster destinazione.
 | `scripts/migrate-pvc.sh` | Crea il PVC sul destinazione; con `-C` copia anche i dati. Per le share di rete (NFS/SMB) ricrea il PV statico |
 | `scripts/migrate-cm.sh` | Copia una o più ConfigMap |
 | `scripts/migrate-secret.sh` | Copia uno o più Secret; quelli gestiti dal cluster si saltano, salvo `-a` |
-| `scripts/migrate-route.sh` | Copia Route e, se manca, il Service associato |
+| `scripts/migrate-route.sh` | Copia Route e i Service referenziati che mancano; con `externalCertificate` anche il Secret TLS e il permesso di lettura per il router |
 
 Ogni script ha l'help con `-h`. Gli script `migrate-*` caricano le funzioni comuni da `scripts/lib/common.sh`: se copi gli script sul bastion, copia anche la directory `lib/`.
 
@@ -114,7 +114,7 @@ Si possono combinare più file JSON in un unico report:
 
 Se una risorsa esiste già sul cluster destinazione, tutti gli script `migrate-*` chiedono conferma prima di sostituirla (cancellazione e ricreazione). Prima di cancellarla, lo script salva la versione esistente: se la ricreazione fallisce, la ripristina (ConfigMap, Secret e Route). Con `-y` la sostituzione è automatica.
 
-Per i PVC la sostituzione cancella il volume e i suoi dati: se la sessione non è interattiva, lo script si ferma a meno che non sia passato esplicitamente `-y`.
+Per i PVC la sostituzione cancella il volume e i suoi dati: se la sessione non è interattiva, lo script si ferma a meno che non sia passato esplicitamente `-y`. Anche `migrate-route.sh`, senza terminale e senza `-y`, non sostituisce la route esistente e la segna come saltata.
 
 Esempio:
 
@@ -137,7 +137,19 @@ Il mapping viene costruito automaticamente dai domini dei due cluster (es. `apps
 
 ### Route
 
-`migrate-route.sh` migra una route con certificato esterno solo se il certificato non è scaduto, copre l'hostname della route e resta valido sul destinazione. Se l'hostname è quello generato da OpenShift, non viene copiato. Il riepilogo indica se aggiornare il DNS esterno.
+`migrate-route.sh` copia la route così com'è. I problemi già presenti sul sorgente, come un certificato scaduto o che non copre l'hostname, vengono segnalati come avvisi ma non bloccano la migrazione. Lo script blocca solo ciò che la migrazione romperebbe.
+
+- **Hostname di default**: l'hostname generato da OpenShift non viene copiato e il destinazione ne genera uno nuovo. Se la route ha un certificato che copriva il vecchio host ma non copre il nuovo, la route viene bloccata. Una wildcard copre un solo livello (`*.example.com` copre `a.example.com`, non `a.b.example.com`).
+- **Service**: vengono migrati, se mancano sul destinazione, sia il Service di `spec.to` sia quelli di `spec.alternateBackends`.
+- **`spec.tls.externalCertificate`**: il Secret TLS viene copiato se manca sul destinazione. Vengono creati anche Role e RoleBinding `router-secret-reader-<secret>`, che permettono al router (`openshift-ingress:router`) di leggere solo quel Secret: OpenShift lo richiede per ammettere la route. Se il destinazione non supporta il campo, la route viene bloccata.
+- **Avvisi sul destinazione**: lo script segnala:
+  - le route reencrypt con `destinationCACertificate` firmato dal service-ca del sorgente;
+  - le annotation cert-manager o cert-utils-operator che rimandano a Issuer o Secret assenti sul destinazione;
+  - le route che nessun IngressController del destinazione seleziona (sharding). Questo controllo viene saltato se gli IngressController non sono leggibili.
+
+Il dominio apps di ciascun cluster viene letto dalla configurazione ingress, dall'IngressController `default` o da una route con hostname generato nel namespace. Solo come ultima risorsa viene dedotto dall'URL dell'API, con un avviso. Per impostarlo a mano usa `SRC_APPS_DOMAIN` e `DST_APPS_DOMAIN`.
+
+Il riepilogo indica se aggiornare il DNS esterno.
 
 ### PVC
 
