@@ -23,7 +23,7 @@ Il namespace deve già esistere sul cluster destinazione.
 | `scripts/scan-namespace.sh` | Report di workload, Secret, ConfigMap, PVC, Service e Route di uno o più namespace |
 | `scripts/scan-to-html.sh` | Genera un report HTML interattivo dai JSON prodotti da `scan-namespace.sh` |
 | `scripts/copy-images.sh` | Copia immagini tra i registry interni dei due cluster con `skopeo` |
-| `scripts/migrate-pvc.sh` | Crea il PVC sul destinazione; con `-C` copia anche i dati |
+| `scripts/migrate-pvc.sh` | Crea il PVC sul destinazione; con `-C` copia anche i dati. Per le share di rete (NFS/SMB) ricrea il PV statico |
 | `scripts/migrate-cm.sh` | Copia una o più ConfigMap |
 | `scripts/migrate-secret.sh` | Copia uno o più Secret; quelli gestiti dal cluster si saltano, salvo `-a` |
 | `scripts/migrate-route.sh` | Copia Route e, se manca, il Service associato |
@@ -147,6 +147,18 @@ Per i PVC, `-c` forza la StorageClass di destinazione e `-m` legge un mapping `s
 export SRC_CONTEXT=src-cluster DST_CONTEXT=dst-cluster SC_MAPPING_FILE=sc-matrix.properties
 ./scripts/migrate-pvc.sh -n my-project -y data
 ```
+
+#### PVC su share di rete (NFS / SMB)
+
+Se il PV legato al PVC sorgente punta a una share di rete (`spec.nfs`, oppure un driver CSI in `NETWORK_CSI_DRIVERS`, default `nfs.csi.k8s.io smb.csi.k8s.io`), lo script:
+
+- crea sul destinazione un PV statico con lo stesso nome e la stessa configurazione (server/path, `volumeHandle`, `mountOptions`, secret ref), con `reclaimPolicy: Retain` e pre-legato al PVC tramite `claimRef`;
+- applica a PV e PVC la StorageClass risolta (`-c`, `-m` o quella del sorgente);
+- migra prima, tramite `migrate-secret.sh`, i secret usati dal PV (es. credenziali SMB) che mancano sul destinazione;
+- porta il PV sorgente a `Retain`, così la cancellazione del PVC sorgente non elimina i dati condivisi;
+- ignora `-C`, perché i due cluster puntano alla stessa share.
+
+Servono permessi a livello cluster: get/patch `pv` sul sorgente, create/delete `pv` sul destinazione. La raggiungibilità della share dai nodi del destinazione non viene verificata.
 
 ## Immagini
 

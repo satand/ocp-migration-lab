@@ -15,9 +15,29 @@ DEBUG="${DEBUG:-false}"
 # Immagine usata per i pod temporanei di copia dati
 RSYNC_POD_IMAGE="${RSYNC_POD_IMAGE:-registry.access.redhat.com/ubi9/ubi-minimal:latest}"
 
+# Driver CSI considerati "share di rete" (lista separata da spazi)
+NETWORK_CSI_DRIVERS="${NETWORK_CSI_DRIVERS:-nfs.csi.k8s.io smb.csi.k8s.io}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # Risorse temporanee da ripulire all'uscita
 CLEANUP_ITEMS=()
 TEMP_DIR=""
+
+# Stato share di rete (popolato da inspect_source_pv)
+SHARE_MODE=false
+SRC_PV_NAME=""
+SRC_PV_JSON=""
+SHARE_KIND=""
+SHARE_DESC=""
+SECRET_REFS=()
+SECRETS_TO_MIGRATE=()
+SECRETS_PRESENT=()
+REPLACE_PV=false
+PATCH_SRC_RECLAIM=false
+SRC_RECLAIM_POLICY=""
+DST_PV_JSON=""
+COPY_DATA_REQUESTED=false
 
 # ==========================================
 # FUNZIONI
@@ -35,6 +55,21 @@ La StorageClass di destinazione viene risolta in questo ordine:
 override esplicito (-c), mapping file (-m), stessa SC del sorgente. Se la SC
 scelta non esiste sul cluster destinazione, lo script chiede quale usare
 (oppure termina con errore se è attivo -y).
+
+Share di rete (NFS, SMB/CIFS):
+Se il PV legato al PVC sorgente punta a una share di rete (spec.nfs oppure
+un driver CSI elencato in NETWORK_CSI_DRIVERS), sul destinazione viene creato
+un PV statico con la stessa configurazione (server/path, volumeHandle,
+mountOptions, secret ref), con reclaimPolicy Retain e pre-legato al PVC.
+In questo caso:
+  - la StorageClass risolta (-c / -m / sorgente) viene applicata a PV e PVC;
+  - i secret referenziati dal PV (es. SMB) mancanti sul destinazione vengono
+    migrati prima tramite migrate-secret.sh;
+  - il PV sorgente viene portato a reclaimPolicy Retain, per evitare che la
+    cancellazione del PVC sorgente elimini i dati condivisi;
+  - se il PV esiste già sul destinazione viene sostituito (previa conferma);
+  - la copia dati (-C) viene ignorata, perché i due cluster usano la stessa share.
+Permessi richiesti: get/patch pv sul sorgente, create/delete pv sul destinazione.
 
 Opzioni:
   -s <context>    Context oc/kubectl del cluster sorgente (obbligatorio)
@@ -56,6 +91,8 @@ Variabili d'ambiente:
   SC_MAPPING_FILE   File di mapping StorageClass, alternativa a -m
   RSYNC_POD_IMAGE   Immagine per i pod temporanei di copia dati
                     (default: registry.access.redhat.com/ubi9/ubi-minimal:latest)
+  NETWORK_CSI_DRIVERS Driver CSI considerati share di rete, separati da spazi
+                    (default: nfs.csi.k8s.io smb.csi.k8s.io)
 
 Esempi:
   # Migra solo la definizione del PVC (namespace = progetto corrente del context sorgente)
@@ -184,7 +221,11 @@ resolve_storage_class() {
             candidate="$src_sc"
             echo "StorageClass: stessa del sorgente '$candidate'"
         else
-            echo "StorageClass: non specificata sul PVC, verrà usata la default del cluster destinazione"
+            if [[ "$SHARE_MODE" == "true" ]]; then
+                echo "StorageClass: non specificata sul PVC, PV e PVC statici verranno creati senza classe"
+            else
+                echo "StorageClass: non specificata sul PVC, verrà usata la default del cluster destinazione"
+            fi
             RESOLVED_SC=""
             return 0
         fi
@@ -259,18 +300,21 @@ CLUSTER_ANNOTATIONS=(
     "kubectl.kubernetes.io/last-applied-configuration"
 )
 
-export_and_clean_pvc() {
+# Legge il PVC sorgente grezzo e lo scrive in SRC_PVC_RAW.
+fetch_source_pvc() {
     local context="$1" namespace="$2" pvc_name="$3"
 
     debug "Esporto PVC '$pvc_name' da namespace '$namespace' (context: $context)"
 
-    local pvc_json
-    if ! pvc_json=$(oc --context "$context" -n "$namespace" get pvc "$pvc_name" -o json 2>/dev/null); then
+    if ! SRC_PVC_RAW=$(oc --context "$context" -n "$namespace" get pvc "$pvc_name" -o json 2>/dev/null); then
         echo "Errore: PVC '$pvc_name' non trovato nel namespace '$namespace' sul cluster sorgente." >&2
         exit 1
     fi
+}
 
-    echo "$pvc_json" | jq '
+# Rimuove dal JSON del PVC i campi specifici del cluster sorgente.
+clean_pvc_json() {
+    printf '%s\n' "$1" | jq '
         del(
             .metadata.uid,
             .metadata.resourceVersion,
@@ -291,6 +335,207 @@ export_and_clean_pvc() {
         )
         | if (.metadata.annotations // {} | length) == 0 then del(.metadata.annotations) else . end
     '
+}
+
+# ------------------------------------------
+# Share di rete
+# ------------------------------------------
+
+is_network_csi_driver() {
+    local driver="$1" d
+    for d in $NETWORK_CSI_DRIVERS; do
+        [[ "$d" == "$driver" ]] && return 0
+    done
+    return 1
+}
+
+# Ispeziona il PV legato al PVC sorgente. Se è una share di rete imposta
+# SHARE_MODE=true e popola SRC_PV_*, SHARE_KIND, SHARE_DESC, SECRET_REFS.
+inspect_source_pv() {
+    local context="$1" namespace="$2" pvc_raw="$3"
+
+    SRC_PV_NAME=$(printf '%s\n' "$pvc_raw" | jq -r '.spec.volumeName // empty')
+    if [[ -z "$SRC_PV_NAME" ]]; then
+        debug "PVC sorgente senza volumeName (non Bound): nessuna ispezione del PV"
+        return 0
+    fi
+
+    debug "Ispeziono il PV sorgente '$SRC_PV_NAME'"
+    if ! SRC_PV_JSON=$(oc --context "$context" get pv "$SRC_PV_NAME" -o json 2>/dev/null); then
+        echo "⚠ Impossibile leggere il PV '$SRC_PV_NAME' sul cluster sorgente (permessi?)." >&2
+        echo "  Procedo come PVC standard, senza rilevamento delle share di rete." >&2
+        SRC_PV_JSON=""
+        return 0
+    fi
+
+    local nfs_server csi_driver
+    nfs_server=$(printf '%s\n' "$SRC_PV_JSON" | jq -r '.spec.nfs.server // empty')
+    csi_driver=$(printf '%s\n' "$SRC_PV_JSON" | jq -r '.spec.csi.driver // empty')
+
+    if [[ -n "$nfs_server" ]]; then
+        SHARE_KIND="nfs"
+        SHARE_DESC=$(printf '%s\n' "$SRC_PV_JSON" | jq -r '"NFS \(.spec.nfs.server):\(.spec.nfs.path)"')
+    elif [[ -n "$csi_driver" ]] && is_network_csi_driver "$csi_driver"; then
+        SHARE_KIND="csi:${csi_driver}"
+        SHARE_DESC=$(printf '%s\n' "$SRC_PV_JSON" | jq -r '
+            .spec.csi as $c
+            | ($c.volumeAttributes // {}) as $a
+            | ( $a.source
+                // (if $a.server then "\($a.server):\($a.share // "")" else null end)
+                // "n/d" ) as $loc
+            | "CSI \($c.driver) (\($loc), handle \($c.volumeHandle))"
+        ')
+    else
+        debug "PV '$SRC_PV_NAME' non è una share di rete riconosciuta"
+        SRC_PV_JSON=""
+        return 0
+    fi
+
+    SHARE_MODE=true
+    SRC_RECLAIM_POLICY=$(printf '%s\n' "$SRC_PV_JSON" | jq -r '.spec.persistentVolumeReclaimPolicy // "Delete"')
+
+    local refs line
+    refs=$(printf '%s\n' "$SRC_PV_JSON" | jq -r --arg ns "$namespace" '
+        (.spec.csi // {})
+        | to_entries[]
+        | select(.key | endswith("SecretRef"))
+        | .value
+        | select(.name != null and .name != "")
+        | "\(if (.namespace // "") == "" then $ns else .namespace end)|\(.name)"
+    ' | sort -u)
+    SECRET_REFS=()
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && SECRET_REFS+=("$line")
+    done <<< "$refs"
+    return 0
+}
+
+# Verifica i secret referenziati dal PV: presenti sul destinazione, da migrare,
+# oppure errore (namespace assente sul destinazione o secret assente sul sorgente).
+check_share_secrets() {
+    local src_context="$1" dst_context="$2"
+    local ref ns name
+    [[ ${#SECRET_REFS[@]} -eq 0 ]] && return 0
+
+    for ref in "${SECRET_REFS[@]}"; do
+        IFS='|' read -r ns name <<< "$ref"
+        if ! oc --context "$dst_context" get namespace "$ns" &>/dev/null; then
+            echo "Errore: il namespace '$ns' del secret '$name' (usato dal PV) non esiste sul destinazione." >&2
+            echo "Crealo con: oc --context $dst_context new-project $ns" >&2
+            exit 1
+        fi
+        if oc --context "$dst_context" -n "$ns" get secret "$name" &>/dev/null; then
+            SECRETS_PRESENT+=("$ref")
+        elif oc --context "$src_context" -n "$ns" get secret "$name" &>/dev/null; then
+            SECRETS_TO_MIGRATE+=("$ref")
+        else
+            echo "Errore: il secret '$ns/$name' usato dal PV non esiste né sul sorgente né sul destinazione." >&2
+            exit 1
+        fi
+    done
+}
+
+# Verifica se il PV esiste già sul destinazione e chiede conferma per sostituirlo.
+check_dest_pv() {
+    local dst_context="$1" pv_name="$2"
+    oc --context "$dst_context" get pv "$pv_name" &>/dev/null || return 0
+
+    if [[ "$SKIP_CONFIRM" == "true" || ! -t 0 ]]; then
+        REPLACE_PV=true
+        echo "⚠ Il PV '$pv_name' esiste già sul destinazione: verrà sostituito."
+        return 0
+    fi
+
+    local ans
+    read -rp "Il PV '$pv_name' esiste già sul destinazione. Sostituire? [s/N] " ans
+    if [[ "$ans" =~ ^[sySY]$ ]]; then
+        REPLACE_PV=true
+    else
+        echo "Operazione annullata."
+        exit 0
+    fi
+}
+
+# Costruisce il JSON del PV statico per il destinazione a partire da SRC_PV_JSON.
+build_dest_pv() {
+    local namespace="$1" pvc_name="$2" sc="$3"
+    printf '%s\n' "$SRC_PV_JSON" | jq \
+        --arg ns "$namespace" --arg pvc "$pvc_name" --arg sc "$sc" '
+        del(
+            .metadata.uid,
+            .metadata.resourceVersion,
+            .metadata.creationTimestamp,
+            .metadata.selfLink,
+            .metadata.managedFields,
+            .metadata.generation,
+            .metadata.ownerReferences,
+            .metadata.finalizers,
+            .metadata.annotations["pv.kubernetes.io/provisioned-by"],
+            .metadata.annotations["pv.kubernetes.io/bound-by-controller"],
+            .metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"],
+            .spec.claimRef,
+            .spec.nodeAffinity,
+            .status
+        )
+        | if (.metadata.annotations // {} | length) == 0 then del(.metadata.annotations) else . end
+        | .spec.persistentVolumeReclaimPolicy = "Retain"
+        | .spec.storageClassName = $sc
+        | .spec.claimRef = {
+            apiVersion: "v1",
+            kind: "PersistentVolumeClaim",
+            namespace: $ns,
+            name: $pvc
+          }
+    '
+}
+
+patch_pv_retain() {
+    local context="$1" pv_name="$2"
+    debug "oc --context $context patch pv $pv_name (reclaimPolicy=Retain)"
+    oc --context "$context" patch pv "$pv_name" --type=merge \
+        -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}' >/dev/null
+}
+
+migrate_share_secrets() {
+    local ref ns name
+    [[ ${#SECRETS_TO_MIGRATE[@]} -eq 0 ]] && return 0
+
+    local migrate_secret="$SCRIPT_DIR/migrate-secret.sh"
+    if [[ ! -x "$migrate_secret" ]]; then
+        echo "Errore: $migrate_secret non trovato o non eseguibile." >&2
+        exit 1
+    fi
+
+    local extra=()
+    [[ "$DEBUG" == "true" ]] && extra+=("-v")
+
+    for ref in "${SECRETS_TO_MIGRATE[@]}"; do
+        IFS='|' read -r ns name <<< "$ref"
+        echo ""
+        echo "--- Migro il secret '$ns/$name' usato dal PV ---"
+        if ! "$migrate_secret" -s "$SRC_CONTEXT" -d "$DST_CONTEXT" -n "$ns" -y ${extra[@]+"${extra[@]}"} "$name"; then
+            echo "Errore: migrazione del secret '$ns/$name' non riuscita." >&2
+            exit 1
+        fi
+        if ! oc --context "$DST_CONTEXT" -n "$ns" get secret "$name" &>/dev/null; then
+            echo "Errore: il secret '$ns/$name' non risulta presente sul destinazione dopo la migrazione." >&2
+            echo "(migrate-secret.sh con -y salta i secret di tipo gestito dal cluster)" >&2
+            exit 1
+        fi
+        echo "✔ Secret '$ns/$name' disponibile sul destinazione"
+    done
+}
+
+wait_pvc_bound() {
+    local context="$1" namespace="$2" pvc_name="$3" timeout="${4:-60}"
+    echo "Attendo il binding del PVC (timeout: ${timeout}s)..."
+    if oc --context "$context" -n "$namespace" wait pvc/"$pvc_name" \
+        --for=jsonpath='{.status.phase}'=Bound --timeout="${timeout}s" &>/dev/null; then
+        echo "✔ PVC '$pvc_name' Bound al PV '$SRC_PV_NAME'"
+    else
+        echo "⚠ Il PVC '$pvc_name' non risulta Bound entro ${timeout}s." >&2
+        echo "  Verifica con: oc --context $context -n $namespace describe pvc $pvc_name" >&2
+    fi
 }
 
 check_pvc_in_use() {
@@ -530,20 +775,49 @@ fi
 # Esporta e pulisci il PVC
 echo ""
 echo "Esporto PVC dal cluster sorgente..."
-CLEAN_PVC=$(export_and_clean_pvc "$SRC_CONTEXT" "$PVC_NAMESPACE" "$PVC_NAME")
+SRC_PVC_RAW=""
+fetch_source_pvc "$SRC_CONTEXT" "$PVC_NAMESPACE" "$PVC_NAME"
+CLEAN_PVC=$(clean_pvc_json "$SRC_PVC_RAW")
+
+# Ispezione del PV sorgente: share di rete?
+inspect_source_pv "$SRC_CONTEXT" "$PVC_NAMESPACE" "$SRC_PVC_RAW"
+if [[ "$SHARE_MODE" == "true" ]]; then
+    echo "✔ Il PV sorgente '$SRC_PV_NAME' punta a una share di rete: $SHARE_DESC"
+    echo "  Sul destinazione verrà creato un PV statico con la stessa configurazione."
+    if printf '%s\n' "$SRC_PV_JSON" | jq -e '.spec.nodeAffinity != null' &>/dev/null; then
+        echo "⚠ Il PV sorgente ha una nodeAffinity (riferita ai nodi del sorgente): verrà rimossa." >&2
+    fi
+    if [[ "$COPY_DATA" == "true" ]]; then
+        COPY_DATA_REQUESTED=true
+        COPY_DATA=false
+        echo "ℹ Copia dati disattivata: il PV punta a una share di rete condivisa."
+    fi
+    [[ "$SRC_RECLAIM_POLICY" != "Retain" ]] && PATCH_SRC_RECLAIM=true
+    check_share_secrets "$SRC_CONTEXT" "$DST_CONTEXT"
+    check_dest_pv "$DST_CONTEXT" "$SRC_PV_NAME"
+fi
 
 SRC_SC=$(echo "$CLEAN_PVC" | jq -r '.spec.storageClassName // empty')
 RESOLVED_SC=""
 resolve_storage_class "$DST_CONTEXT" "$SRC_SC" "$DST_SC" "$SC_MAPPING_FILE"
 
-if [[ -n "$RESOLVED_SC" ]]; then
+if [[ "$SHARE_MODE" == "true" ]]; then
+    # PV e PVC devono avere la stessa storageClassName ("" se non risolta,
+    # altrimenti l'admission assegnerebbe la SC di default al PVC).
+    CLEAN_PVC=$(echo "$CLEAN_PVC" | jq --arg sc "$RESOLVED_SC" --arg pv "$SRC_PV_NAME" '
+        .spec.storageClassName = $sc | .spec.volumeName = $pv
+    ')
+    DST_PV_JSON=$(build_dest_pv "$PVC_NAMESPACE" "$PVC_NAME" "$RESOLVED_SC")
+elif [[ -n "$RESOLVED_SC" ]]; then
     CLEAN_PVC=$(echo "$CLEAN_PVC" | jq --arg sc "$RESOLVED_SC" '.spec.storageClassName = $sc')
 else
     CLEAN_PVC=$(echo "$CLEAN_PVC" | jq 'del(.spec.storageClassName)')
 fi
 
 # Estrai info per il riepilogo
-PVC_SC=$(echo "$CLEAN_PVC" | jq -r '.spec.storageClassName // "(default)"')
+PVC_SC=$(echo "$CLEAN_PVC" | jq -r '
+    if .spec.storageClassName == "" then "(nessuna)" else (.spec.storageClassName // "(default)") end
+')
 PVC_SIZE=$(echo "$CLEAN_PVC" | jq -r '.spec.resources.requests.storage // "N/A"')
 PVC_ACCESS=$(echo "$CLEAN_PVC" | jq -r '.spec.accessModes | join(", ")')
 PVC_LABELS=$(echo "$CLEAN_PVC" | jq -r '
@@ -561,12 +835,37 @@ echo "  StorageClass:    $PVC_SC"
 echo "  Dimensione:      $PVC_SIZE"
 echo "  Access Modes:    $PVC_ACCESS"
 echo "  Labels:          $PVC_LABELS"
+if [[ "$SHARE_MODE" == "true" ]]; then
+    pv_note="statico, Retain"
+    [[ "$REPLACE_PV" == "true" ]] && pv_note+=", sostituisce l'esistente"
+    echo "  Tipo volume:     share di rete — $SHARE_DESC"
+    echo "  PV:              $SRC_PV_NAME ($pv_note)"
+    if [[ ${#SECRETS_TO_MIGRATE[@]} -gt 0 ]]; then
+        for ref in "${SECRETS_TO_MIGRATE[@]}"; do
+            echo "  Secret:          ${ref/|//} (da migrare)"
+        done
+    fi
+    if [[ ${#SECRETS_PRESENT[@]} -gt 0 ]]; then
+        for ref in "${SECRETS_PRESENT[@]}"; do
+            echo "  Secret:          ${ref/|//} (già presente)"
+        done
+    fi
+    if [[ "$PATCH_SRC_RECLAIM" == "true" ]]; then
+        echo "  PV sorgente:     reclaimPolicy $SRC_RECLAIM_POLICY → Retain (verrà modificata)"
+    fi
+    [[ "$COPY_DATA_REQUESTED" == "true" ]] && echo "  Copia dati:      disattivata (share condivisa)"
+fi
 echo ""
 
 if [[ "$DEBUG" == "true" ]]; then
     echo "[DEBUG] Definizione PVC pulita:" >&2
     echo "$CLEAN_PVC" | jq . >&2
     echo "" >&2
+    if [[ "$SHARE_MODE" == "true" ]]; then
+        echo "[DEBUG] Definizione PV destinazione:" >&2
+        echo "$DST_PV_JSON" | jq . >&2
+        echo "" >&2
+    fi
 fi
 
 # Con copia dati, verifica prima di creare il PVC se il sorgente è montato da pod attivi
@@ -593,9 +892,36 @@ if [[ "$SKIP_CONFIRM" != "true" ]]; then
     fi
 fi
 
+# Preparazione share di rete: protezione PV sorgente e secret
+if [[ "$SHARE_MODE" == "true" ]]; then
+    if [[ "$PATCH_SRC_RECLAIM" == "true" ]]; then
+        echo ""
+        echo "Imposto reclaimPolicy Retain sul PV sorgente '$SRC_PV_NAME'..."
+        if ! patch_pv_retain "$SRC_CONTEXT" "$SRC_PV_NAME"; then
+            echo "Errore: impossibile modificare la reclaimPolicy del PV sorgente." >&2
+            echo "Nessuna modifica è stata applicata al cluster destinazione." >&2
+            exit 1
+        fi
+        echo "✔ PV sorgente protetto (Retain)"
+    fi
+    migrate_share_secrets
+fi
+
 # Crea (o sostituisci) il PVC sul cluster destinazione
 echo ""
 if [[ "$REPLACE_PVC" == "true" ]]; then
+    if [[ "$SHARE_MODE" == "true" ]]; then
+        # Se il PVC esistente è legato al PV che stiamo per ricreare, lo
+        # proteggiamo prima: la cancellazione non deve mai toccare la share.
+        existing_pv=$(oc --context "$DST_CONTEXT" -n "$PVC_NAMESPACE" get pvc "$PVC_NAME" \
+            -o jsonpath='{.spec.volumeName}' 2>/dev/null || true)
+        if [[ -n "$existing_pv" && "$existing_pv" == "$SRC_PV_NAME" ]]; then
+            if ! patch_pv_retain "$DST_CONTEXT" "$existing_pv"; then
+                echo "Errore: impossibile impostare Retain sul PV '$existing_pv' del destinazione." >&2
+                exit 1
+            fi
+        fi
+    fi
     echo "Elimino PVC esistente sul cluster destinazione..."
     if ! oc --context "$DST_CONTEXT" -n "$PVC_NAMESPACE" delete pvc "$PVC_NAME" --wait=true 2>/dev/null; then
         echo "Errore durante l'eliminazione del PVC '$PVC_NAME' esistente." >&2
@@ -603,12 +929,38 @@ if [[ "$REPLACE_PVC" == "true" ]]; then
     fi
     echo "✔ PVC eliminato, ricreo..."
 fi
+
+if [[ "$SHARE_MODE" == "true" ]]; then
+    if [[ "$REPLACE_PV" == "true" ]]; then
+        echo "Elimino PV esistente '$SRC_PV_NAME' sul cluster destinazione..."
+        if ! patch_pv_retain "$DST_CONTEXT" "$SRC_PV_NAME"; then
+            echo "Errore: impossibile impostare Retain sul PV '$SRC_PV_NAME' prima della cancellazione." >&2
+            exit 1
+        fi
+        if ! oc --context "$DST_CONTEXT" delete pv "$SRC_PV_NAME" --wait=true >/dev/null; then
+            echo "Errore durante l'eliminazione del PV '$SRC_PV_NAME' esistente." >&2
+            exit 1
+        fi
+        echo "✔ PV eliminato (i dati sulla share non sono stati toccati), ricreo..."
+    fi
+    echo "Creo PV statico '$SRC_PV_NAME' sul cluster destinazione..."
+    if ! echo "$DST_PV_JSON" | oc --context "$DST_CONTEXT" apply -f - >/dev/null; then
+        echo "Errore durante la creazione del PV '$SRC_PV_NAME'." >&2
+        exit 1
+    fi
+    echo "✔ PV '$SRC_PV_NAME' creato sul cluster destinazione"
+fi
+
 echo "Creo PVC sul cluster destinazione..."
 echo "$CLEAN_PVC" | oc --context "$DST_CONTEXT" -n "$PVC_NAMESPACE" apply -f - >/dev/null
 if [[ "$REPLACE_PVC" == "true" ]]; then
     echo "✔ PVC '$PVC_NAME' sostituito sul cluster destinazione"
 else
     echo "✔ PVC '$PVC_NAME' creato sul cluster destinazione"
+fi
+
+if [[ "$SHARE_MODE" == "true" ]]; then
+    wait_pvc_bound "$DST_CONTEXT" "$PVC_NAMESPACE" "$PVC_NAME"
 fi
 
 # Copia dati (opzionale)
@@ -627,4 +979,10 @@ echo "============================================================"
 echo "✔ Migrazione completata con successo!"
 echo "  PVC '$PVC_NAME' disponibile su $DST_CONTEXT (ns: $PVC_NAMESPACE)"
 [[ "$COPY_DATA" == "true" ]] && echo "  Dati copiati: SÌ"
+if [[ "$SHARE_MODE" == "true" ]]; then
+    echo "  Share di rete:  $SHARE_DESC (PV '$SRC_PV_NAME', Retain)"
+    echo ""
+    echo "⚠ La raggiungibilità della share dai nodi del destinazione (rete, firewall,"
+    echo "  export/ACL) non è stata verificata: controllala montando il PVC in un pod."
+fi
 echo "============================================================"
