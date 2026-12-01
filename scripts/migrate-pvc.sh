@@ -440,15 +440,19 @@ check_dest_pv() {
     local dst_context="$1" pv_name="$2"
     oc --context "$dst_context" get pv "$pv_name" &>/dev/null || return 0
 
-    if [[ "$SKIP_CONFIRM" == "true" || ! -t 0 ]]; then
+    if [[ "$SKIP_CONFIRM" == "true" ]]; then
         REPLACE_PV=true
-        echo "⚠ Il PV '$pv_name' esiste già sul destinazione: verrà sostituito."
+        echo "⚠ Il PV '$pv_name' esiste già sul destinazione: verrà sostituito (-y)."
         return 0
     fi
 
-    local ans
-    read -rp "Il PV '$pv_name' esiste già sul destinazione. Sostituire? [s/N] " ans
-    if [[ "$ans" =~ ^[sySY]$ ]]; then
+    if [[ ! -t 0 ]]; then
+        echo "Errore: il PV '$pv_name' esiste già sul destinazione e la sessione non è interattiva." >&2
+        echo "Usa -y per confermarne esplicitamente la sostituzione." >&2
+        exit 1
+    fi
+
+    if ask_yes_no "Il PV '$pv_name' esiste già sul destinazione. Sostituire?"; then
         REPLACE_PV=true
     else
         echo "Operazione annullata."
